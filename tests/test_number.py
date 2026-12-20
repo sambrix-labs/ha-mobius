@@ -86,6 +86,7 @@ async def _pump_entry(hass):
 
 
 @pytest.mark.asyncio
+@pytest.mark.held_connection
 async def test_poll_interval_number_created_on_tank_device_with_default(hass):
     """Attached to the synthetic TANK device (confirmed by the
     entity_id coming from the tank's own name, "Mock Title", not the

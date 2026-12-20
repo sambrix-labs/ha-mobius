@@ -21,7 +21,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import MobiusRuntimeData
-from .const import POLL_INTERVAL
+from .const import ON_DEMAND_POLL_INTERVAL, POLL_INTERVAL
 from .coordinator import MobiusDeviceCoordinator
 from .entity import async_add_device_entities, async_run_on_device, entry_tank_identifier
 
@@ -31,13 +31,15 @@ _LOGGER = logging.getLogger(__name__)
 # device unavailable after a single failed poll.
 MIN_POLL_INTERVAL_SECONDS = 10
 MAX_POLL_INTERVAL_SECONDS = 300
+# A one-device tank connects only on demand, so it checks far less often.
+ON_DEMAND_MAX_POLL_INTERVAL_SECONDS = 3600
 
 
 class PollIntervalNumber(RestoreNumber):
     """
     Poll interval (seconds) of every coordinator of the tank. A change takes
     effect at each coordinator's next scheduled refresh. Restored after a
-    restart; defaults to POLL_INTERVAL.
+    restart; defaults to POLL_INTERVAL (ON_DEMAND_POLL_INTERVAL on demand).
     """
 
     _attr_has_entity_name = True
@@ -57,6 +59,9 @@ class PollIntervalNumber(RestoreNumber):
         self._attr_device_info = DeviceInfo(identifiers={tank_identifier})
         self._entry = entry
         self._attr_native_value = POLL_INTERVAL.total_seconds()
+        if entry.runtime_data.on_demand:
+            self._attr_native_max_value = ON_DEMAND_MAX_POLL_INTERVAL_SECONDS
+            self._attr_native_value = ON_DEMAND_POLL_INTERVAL.total_seconds()
 
     @callback
     def async_entity_id_changed(self, old_entity_id: str) -> None:

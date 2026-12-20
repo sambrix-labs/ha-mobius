@@ -933,6 +933,7 @@ def _single_device_notification(hass, entry):
     return async_get_persistent_notifications(hass).get(f"mobius_single_device_tank_{entry.entry_id}")
 
 
+@pytest.mark.held_connection
 async def test_single_device_tank_notifies(hass):
     entry = await _setup_entry_with_devices(hass, [{CONF_SERIAL: PUMP_SERIAL, CONF_ADDRESS: PUMP_ADDRESS}])
 
@@ -951,6 +952,7 @@ async def test_tank_with_several_devices_does_not_notify(hass):
     assert _single_device_notification(hass, entry) is None
 
 
+@pytest.mark.held_connection
 async def test_the_notification_comes_back_after_a_reload(hass):
     """It is posted on every setup, so dismissing it isn't permanent."""
     from homeassistant.components import persistent_notification
@@ -979,6 +981,7 @@ async def test_the_notification_comes_back_after_a_reload(hass):
     assert _single_device_notification(hass, entry) is not None
 
 
+@pytest.mark.held_connection
 async def test_the_notification_goes_away_when_the_entry_is_unloaded(hass):
     entry = await _setup_entry_with_devices(hass, [{CONF_SERIAL: PUMP_SERIAL, CONF_ADDRESS: PUMP_ADDRESS}])
     assert _single_device_notification(hass, entry) is not None

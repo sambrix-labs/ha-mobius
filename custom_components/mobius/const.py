@@ -18,6 +18,9 @@ CONF_PAN_ID = "pan_id"
 # Poll interval for every device (status and schedule in one read).
 POLL_INTERVAL = timedelta(seconds=30)
 
+# Check interval of a one-device tank, which connects only on demand.
+ON_DEMAND_POLL_INTERVAL = timedelta(hours=1)
+
 # Connection attempts (gateway connects/reconnects and mesh address
 # discovery) allowed in flight at once, across all config entries. Open
 # gateway connections don't hold a permit, so with 1 there is at most one new

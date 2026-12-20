@@ -68,8 +68,8 @@ from bleak_retry_connector import clear_cache as clear_bluez_service_cache
 
 from .const import (
     ADVERTISEMENT_MAX_AGE, BATCH_FAILURE_THRESHOLD, CLOCK_DRIFT_MAX_POLL_SECONDS, CONNECT_TIMEOUT, DOMAIN, GATEWAY_GONE_AFTER,
-    IDLE_DISCONNECT_AFTER, MARK_UNAVAILABLE_AFTER, MESH_LIST_FRESH_FOR_FAILURES, POLL_INTERVAL, RECOVERY_CHECK_REASON,
-    RELAY_PROBE_TIMEOUT, STATIC_REFRESH_INTERVAL,
+    IDLE_DISCONNECT_AFTER, MARK_UNAVAILABLE_AFTER, MESH_LIST_FRESH_FOR_FAILURES, ON_DEMAND_POLL_INTERVAL, POLL_INTERVAL,
+    RECOVERY_CHECK_REASON, RELAY_PROBE_TIMEOUT, STATIC_REFRESH_INTERVAL,
 )
 from .gateway_registry import GatewayRegistry, PanGroup, RestartAction, params_with_parent_serial
 
@@ -905,10 +905,15 @@ class MobiusDeviceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry, registry: GatewayRegistry,
-        serial: str, pan_id: int, bluetooth_only: bool = False,
+        serial: str, pan_id: int, bluetooth_only: bool = False, on_demand: bool = False,
     ):
-        super().__init__(hass, _LOGGER, name=f"mobius_{serial}", update_interval=POLL_INTERVAL)
+        super().__init__(
+            hass, _LOGGER, name=f"mobius_{serial}",
+            update_interval=ON_DEMAND_POLL_INTERVAL if on_demand else POLL_INTERVAL,
+        )
         self.config_entry = entry
+        # A one-device tank: its connection is opened only on demand.
+        self.on_demand = on_demand
         self.registry = registry
         self.serial = serial
         self.pan_id = pan_id
@@ -1088,7 +1093,9 @@ class MobiusDeviceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         caller (async, see _check_bluetooth_only())."""
         self.bluetooth_only = True
         if self.direct_connection is None:
-            self.direct_connection = MobiusConnectionManager(self.hass, self.serial, self.registry.semaphore)
+            self.direct_connection = MobiusConnectionManager(
+                self.hass, self.serial, self.registry.semaphore, on_demand=self.on_demand,
+            )
 
     async def _check_bluetooth_only(self) -> None:
         """

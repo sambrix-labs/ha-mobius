@@ -157,6 +157,8 @@ class PanGroup:
     pan_id: int
     gateway_serial: Optional[str] = None
     gateway_connection: Optional["MobiusConnectionManager"] = None
+    # A one-device tank's gateway connection is opened only on demand.
+    on_demand: bool = False
     members: dict[str, MemberState] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Held for each poll of a member over the gateway connection, so the
@@ -269,7 +271,7 @@ class GatewayRegistry:
 
     async def join(
         self, pan_id: int, serial: str, rssi: Optional[int] = None,
-        prefer_as_gateway: bool = False,
+        prefer_as_gateway: bool = False, on_demand: bool = False,
     ) -> PanGroup:
         """Adds `serial` to the group of `pan_id`, creating the group if needed, and
         returns it once it has a gateway (waiting for the election of a new
@@ -279,9 +281,13 @@ class GatewayRegistry:
         config flow ran discover_tank() on it), so a new group makes it gateway
         right away instead of running the RSSI election. Ignored for a group that
         already has a gateway or an election in progress.
+
+        on_demand: the group's gateway connections are opened only on demand
+        (a one-device tank).
         """
         group = self._group_for(pan_id)
         async with group.lock:
+            group.on_demand = on_demand
             existing = group.members.get(serial)
             if existing is not None:
                 # Keep the existing MemberState (and its cached mesh address) across
@@ -417,7 +423,7 @@ class GatewayRegistry:
         for member in group.members.values():
             member.consecutive_relay_failures = 0
         group.gateway_connection = (
-            MobiusConnectionManager(self.hass, serial, self.semaphore)
+            MobiusConnectionManager(self.hass, serial, self.semaphore, on_demand=group.on_demand)
             if serial is not None else None
         )
 

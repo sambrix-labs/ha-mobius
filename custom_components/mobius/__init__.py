@@ -70,6 +70,8 @@ def resolve_tank_device_id(hass: HomeAssistant, entry_id: str, tank_identifier: 
 class MobiusRuntimeData:
     """Runtime state of one config entry (one tank, one or more devices)."""
     coordinators: dict[str, MobiusDeviceCoordinator] = field(default_factory=dict)
+    # A one-device tank connects only to act (_is_on_demand()).
+    on_demand: bool = False
     # Whether _async_check_tank_time() may set the clock (TimeSyncSwitch).
     time_sync_enabled: bool = True
     # Monotonic time of the last automatic clock sync (TIME_SYNC_COOLDOWN),
@@ -132,6 +134,12 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 _current_rssi = advertising_rssi
 
 
+def _is_on_demand(entry: ConfigEntry) -> bool:
+    """A tank with exactly one device connects to it only to act and closes
+    the link shortly after, so the Mobius app can use it in between."""
+    return len(entry.data.get(CONF_DEVICES, [])) == 1
+
+
 def _single_device_notification_id(entry: ConfigEntry) -> str:
     return f"{DOMAIN}_single_device_tank_{entry.entry_id}"
 
@@ -150,7 +158,8 @@ def _notify_single_device_tank(hass: HomeAssistant, entry: ConfigEntry) -> None:
     even if it was dismissed), and dismissed when the entry is unloaded or
     the tank gains a second device.
     """
-    if len(entry.data.get(CONF_DEVICES, [])) != 1:
+    # On demand the link is closed between uses, so the app can connect.
+    if len(entry.data.get(CONF_DEVICES, [])) != 1 or _is_on_demand(entry):
         _dismiss_single_device_notification(hass, entry)
         return
     persistent_notification.async_create(
@@ -237,7 +246,10 @@ async def _async_revalidate_tank(hass: HomeAssistant, entry: ConfigEntry, now=No
         # join() of any member re-runs the election over all members.
         recovery_serial = known_devices[0][CONF_SERIAL]
         recovery_member = group.members.get(recovery_serial)
-        await registry.join(pan_id, recovery_serial, rssi=recovery_member.rssi if recovery_member else None)
+        await registry.join(
+            pan_id, recovery_serial, rssi=recovery_member.rssi if recovery_member else None,
+            on_demand=runtime is not None and runtime.on_demand,
+        )
         _LOGGER.debug(
             "Tank %r had no gateway at all -- re-triggered election (result "
             "picked up by that device's own next regular poll cycle)", entry.title,
@@ -469,6 +481,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     _register_tank_device(hass, entry, entry.data.get(CONF_MLPREFIX), pan_id)
     _notify_single_device_tank(hass, entry)
+    on_demand = _is_on_demand(entry)
 
     rssi_by_serial = {d[CONF_SERIAL]: _current_rssi(hass, d[CONF_SERIAL]) for d in devices}
     # Bluetooth-only devices (not on the mesh) are set up separately below:
@@ -524,12 +537,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ordered_devices = sorted(mesh_devices, key=lambda d: d[CONF_SERIAL] != working_serial)
     for device in ordered_devices:
         serial = device[CONF_SERIAL]
-        group = await registry.join(pan_id, serial, rssi_by_serial[serial], prefer_as_gateway=(serial == working_serial))
+        group = await registry.join(
+            pan_id, serial, rssi_by_serial[serial], prefer_as_gateway=(serial == working_serial), on_demand=on_demand,
+        )
 
         if group.members[serial].mesh_address is None and serial in addresses_by_serial:
             registry.update_mesh_address(pan_id, serial, addresses_by_serial[serial])
 
-        coordinator = MobiusDeviceCoordinator(hass, entry, registry, serial, pan_id)
+        coordinator = MobiusDeviceCoordinator(hass, entry, registry, serial, pan_id, on_demand=on_demand)
         coordinators[serial] = coordinator
         if serial == working_serial:
             await _async_discover_missing_mesh_address(hass, registry, pan_id, serial, semaphore)
@@ -541,7 +556,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         serial = device[CONF_SERIAL]
         if serial not in bluetooth_only:
             continue
-        coordinator = MobiusDeviceCoordinator(hass, entry, registry, serial, pan_id, bluetooth_only=True)
+        coordinator = MobiusDeviceCoordinator(
+            hass, entry, registry, serial, pan_id, bluetooth_only=True, on_demand=on_demand,
+        )
         if not mesh_devices and not coordinators:
             # A tank of Bluetooth-only devices: the first one decides
             # whether the entry is ready.
@@ -550,7 +567,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             later.append(coordinator)
         coordinators[serial] = coordinator
 
-    entry.runtime_data = MobiusRuntimeData(coordinators=coordinators)
+    entry.runtime_data = MobiusRuntimeData(coordinators=coordinators, on_demand=on_demand)
     _LOGGER.debug(
         "%r set up: %d/%d device(s) immediately available (gateway: %s)",
         entry.title,

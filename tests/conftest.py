@@ -49,3 +49,14 @@ def every_device_advertising(request):
         return
     with patch("custom_components.mobius.coordinator.is_advertising", return_value=True):
         yield
+
+
+@pytest.fixture(autouse=True)
+def held_connection(request):
+    """A test marked `held_connection` sets up a one-device tank with the
+    held (upstream) connection instead of on demand."""
+    if not request.node.get_closest_marker("held_connection"):
+        yield
+        return
+    with patch("custom_components.mobius._is_on_demand", return_value=False):
+        yield

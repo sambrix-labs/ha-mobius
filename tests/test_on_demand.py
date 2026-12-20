@@ -4,17 +4,22 @@ link IDLE_DISCONNECT_AFTER after the last use."""
 import asyncio
 import contextlib
 import logging
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
-from tests.common import async_fire_time_changed
+from tests.common import MockConfigEntry, async_fire_time_changed, async_get_persistent_notifications
 
-from custom_components.mobius.const import CONNECT_TIMEOUT, RECOVERY_CHECK_REASON
-from custom_components.mobius.coordinator import (
-    ConnectFailed, DeviceNotAdvertising, MobiusConnectionManager,
+from custom_components.mobius import _is_on_demand
+from custom_components.mobius.const import (
+    CONF_DEVICES, CONF_SERIAL, CONNECT_TIMEOUT, DOMAIN, POLL_INTERVAL, RECOVERY_CHECK_REASON,
 )
-from tests.test_coordinator import PUMP_SERIAL
+from custom_components.mobius.coordinator import (
+    ConnectFailed, DeviceNotAdvertising, MobiusConnectionManager, MobiusDeviceCoordinator,
+)
+from tests.test_coordinator import PAN_ID, PUMP_SERIAL, _make_registry
+from tests.test_number import _pump_entry
 
 
 def _fake_link_device(device=None) -> MagicMock:
@@ -339,3 +344,76 @@ async def test_held_mode_never_idles_or_logs(hass, freezer, caplog):
     assert "FAILED" not in caplog.text
     assert manager.recheck_wanted is False
     await manager.disconnect()
+
+
+# --- Task 2: a one-device tank runs on demand ---------------------------------
+
+def test_on_demand_only_with_exactly_one_device():
+    def entry(n):
+        return MockConfigEntry(domain=DOMAIN, data={CONF_DEVICES: [{CONF_SERIAL: f"S{i}"} for i in range(n)]})
+
+    assert _is_on_demand(entry(1)) is True
+    assert _is_on_demand(entry(2)) is False
+
+
+async def test_coordinator_interval(hass):
+    assert MobiusDeviceCoordinator(
+        hass, MagicMock(), _make_registry(hass), PUMP_SERIAL, PAN_ID, on_demand=True,
+    ).update_interval == timedelta(hours=1)
+    assert MobiusDeviceCoordinator(
+        hass, MagicMock(), _make_registry(hass), PUMP_SERIAL, PAN_ID,
+    ).update_interval == POLL_INTERVAL
+
+
+async def test_join_hands_on_demand_to_the_gateway_connection(hass):
+    registry = _make_registry(hass)
+    group = await registry.join(PAN_ID, PUMP_SERIAL, rssi=-50, prefer_as_gateway=True, on_demand=True)
+    assert group.on_demand is True and group.gateway_connection.on_demand is True
+
+
+async def test_join_without_on_demand_stays_held(hass):
+    registry = _make_registry(hass)
+    group = await registry.join(PAN_ID, PUMP_SERIAL, rssi=-50, prefer_as_gateway=True)
+    assert group.on_demand is False and group.gateway_connection.on_demand is False
+
+
+async def test_bluetooth_only_connection_is_on_demand(hass):
+    coordinator = MobiusDeviceCoordinator(
+        hass, MagicMock(), _make_registry(hass), PUMP_SERIAL, PAN_ID, bluetooth_only=True, on_demand=True,
+    )
+    assert coordinator.direct_connection.on_demand is True
+
+
+async def test_one_device_setup_runs_on_demand(hass):
+    async with _pump_entry(hass) as (entry, _device):
+        assert entry.runtime_data.on_demand is True
+        assert entry.runtime_data.coordinators[PUMP_SERIAL].update_interval == timedelta(hours=1)
+        registry = hass.data[DOMAIN]["gateway_registry"]
+        assert registry.group(PAN_ID).gateway_connection.on_demand is True
+
+
+async def test_poll_interval_number_defaults_to_an_hour(hass):
+    async with _pump_entry(hass):
+        state = hass.states.get("number.mock_title_poll_interval")
+        assert float(state.state) == 3600.0
+        assert state.attributes["max"] == 3600
+
+
+async def test_one_device_tank_gets_no_app_notification(hass):
+    async with _pump_entry(hass) as (entry, _device):
+        assert f"{DOMAIN}_single_device_tank_{entry.entry_id}" not in async_get_persistent_notifications(hass)
+
+
+async def test_tank_check_rejoin_keeps_the_tank_on_demand(hass):
+    """The tank check re-elects a lost gateway with join(); the new gateway
+    connection must stay on demand."""
+    from custom_components.mobius import _async_revalidate_tank
+
+    async with _pump_entry(hass) as (entry, _device):
+        registry = hass.data[DOMAIN]["gateway_registry"]
+        group = registry.group(PAN_ID)
+        registry._election_settle_seconds = 0
+        registry._assign_gateway(group, None)
+        await _async_revalidate_tank(hass, entry)
+        await hass.async_block_till_done()  # the election runs in the background
+        assert group.gateway_connection.on_demand is True
