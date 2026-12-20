@@ -436,8 +436,10 @@ class MobiusConnectionManager:
         # A running idle close, awaited by disconnect().
         self._idle_closing: Optional[asyncio.Task] = None
         # On demand: the last hold() failed, so the device is checked again
-        # when it next advertises.
+        # when it next advertises; recheck_since is when it failed (on
+        # bluetooth.MONOTONIC_TIME(), the clock advertisements are stamped with).
         self.recheck_wanted = False
+        self.recheck_since: Optional[float] = None
         # ensure_connected() was called during the current run of hold()s:
         # only then does their outcome say anything about the link.
         self._touched = False
@@ -530,6 +532,7 @@ class MobiusConnectionManager:
                     _LOGGER.warning("%s: %s FAILED: %s", self.serial, reason, err)
                 if reason != RECOVERY_CHECK_REASON:
                     self.recheck_wanted = True
+                    self.recheck_since = bluetooth.MONOTONIC_TIME()
             raise
         else:
             if self.on_demand and self._touched:

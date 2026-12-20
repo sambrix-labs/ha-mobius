@@ -211,6 +211,8 @@ async def _async_revalidate_tank(hass: HomeAssistant, entry: ConfigEntry, now=No
     Periodic per-entry check (TANK_REVALIDATION_INTERVAL):
 
     1. Creates entities missed at setup (async_add_missing_device_entities()).
+       On demand, a device that failed and has advertised since gets its
+       one recovery check (async_seen_advertising()).
     2. Without a gateway, re-triggers the gateway election through
        registry.join(). Bluetooth-only devices take no part in this or the
        steps below.
@@ -230,6 +232,20 @@ async def _async_revalidate_tank(hass: HomeAssistant, entry: ConfigEntry, now=No
     from .entity import async_add_missing_device_entities
     async_add_missing_device_entities(entry)
 
+    # On demand, after a failure: one check once the device advertises
+    # again. Home Assistant calls the advertisement callback only when the
+    # payload changes, and a pump's never does, so the cache is read here.
+    runtime: MobiusRuntimeData | None = getattr(entry, "runtime_data", None)
+    for coordinator in runtime.coordinators.values() if runtime is not None else []:
+        connection = coordinator._connection() if coordinator.on_demand else None
+        if connection is None or not connection.recheck_wanted:
+            continue
+        info = _find_in_bluetooth_cache(hass, coordinator.serial)
+        # Only an advertisement newer than the failure: an older one would
+        # spend the one check while the device is still restarting.
+        if info is not None and info.time > connection.recheck_since:
+            coordinator.async_seen_advertising()
+
     found = _entry_group(hass, entry)
     if found is None:
         return
@@ -237,7 +253,6 @@ async def _async_revalidate_tank(hass: HomeAssistant, entry: ConfigEntry, now=No
 
     # Bluetooth-only devices are never on the mesh: they are neither
     # expected in its peer list nor candidates for the election below.
-    runtime: MobiusRuntimeData | None = getattr(entry, "runtime_data", None)
     bluetooth_only = {
         serial for serial, c in (runtime.coordinators.items() if runtime is not None else []) if c.bluetooth_only
     }

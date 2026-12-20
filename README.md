@@ -11,8 +11,8 @@ Not affiliated with or endorsed by any of these companies.
 ## Sambrix fork
 
 A fork of [r3pek/ha-mobius](https://code.r3pek.org/r3pek/ha-mobius) 0.13.0
-for a tank with one device, made because an AI Axis 90 whose Bluetooth hung
-every 0.5-2.5 h under a permanent connection. Install it in HACS as a custom
+for a tank with one device. It was made because an AI Axis 90's Bluetooth
+hung every 0.5-2.5 h under a permanent connection. Install it in HACS as a custom
 repository: `https://github.com/sambrix-labs/ha-mobius`.
 
 - **One device in the tank (the config entry): connect on demand.** The
@@ -25,9 +25,10 @@ repository: `https://github.com/sambrix-labs/ha-mobius`.
   range, so an entry that existed before the fork keeps its old interval
   (e.g. 30 s): set the number to 3600 by hand.
 - **Failures**: the device stays the gateway; its entities go unavailable
-  at the first failed check. After a failure, the device's next Bluetooth
-  advertisement triggers one check ("check after advertisement"); if that
-  check fails too, the next advertisement does not trigger another.
+  at the first failed check (an hourly check always comes after the 5-min
+  grace without a good reading). After a failure, the device is checked
+  once within a minute of advertising again ("check after advertisement");
+  if that check fails too, advertising does not trigger another.
 - **Clock**: synced only from a fresh reading.
 - **Log** (logger `custom_components.mobius`): INFO `connected for <reason>
   in ...`, `<reason> OK -- speed ..., clock off by ...` and `disconnected

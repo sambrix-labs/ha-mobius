@@ -115,7 +115,9 @@ In `MobiusConnectionManager` (coordinator.py), on-demand mode only:
 - **Back after a failure (my call):** once a check or operation has failed, the pump's next advertisement (HA's
   Bluetooth callback — an event, not a timer) triggers **one** check, so after Godwin power-cycles the pump the entities
   and the portal's alert recover within seconds instead of waiting up to an hour. Only after a failure; never in normal
-  running.
+  running. *Amended (final review):* HA calls that callback only when the advertisement's payload changes, and the
+  pump's never does, so the 1-min tank check also looks in HA's Bluetooth cache: an advertisement newer than the
+  failure triggers the same one check (within a minute, not seconds).
 - **The only gateway is never dropped (my call):** in on-demand mode a failed connect or operation marks the pump
   unreachable (entities unavailable after the grace, as above) but keeps it as the tank's gateway — no promotion away, no
   "no gateway" state — so the next portal write or check simply tries to connect again. `gateway_registry.py` changes

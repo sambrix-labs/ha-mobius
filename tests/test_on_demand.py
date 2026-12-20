@@ -748,6 +748,93 @@ async def test_failed_recovery_check_does_not_rearm(hass):
     await coordinator.async_shutdown()  # the refresh debouncer's cooldown timer
 
 
+# Home Assistant calls the advertisement callback only when the payload
+# changes, and a pump's never does: the 1-min tank check finds the
+# advertisement in its Bluetooth cache instead.
+
+async def _failed_check(hass, coordinator, conn):
+    with _patched_link(conn, make_device=_make_fake_pump_device):
+        conn._resolve_current_ble_device.return_value = None  # not advertising
+        await coordinator.async_refresh()
+    assert coordinator.last_update_success is False and conn.recheck_wanted is True
+
+
+@contextlib.contextmanager
+def _advertised(seconds_after_failure, conn):
+    """The pump's unchanged advertisement in Home Assistant's Bluetooth
+    cache, received `seconds_after_failure` after the failure."""
+    info = _pump_advertisement()
+    info.time = conn.recheck_since + seconds_after_failure
+    with patch("custom_components.mobius.coordinator.bluetooth.async_discovered_service_info", return_value=[info]):
+        yield
+
+
+async def _tank_check(hass, entry) -> None:
+    from custom_components.mobius import _async_revalidate_tank
+
+    await _async_revalidate_tank(hass, entry)
+    await hass.async_block_till_done()
+
+
+async def test_tank_check_recovers_once_when_advertising_after_a_failure(hass, caplog):
+    entry, _device_id, coordinator, conn = await _on_demand_pump(hass)
+    await _failed_check(hass, coordinator, conn)
+    coordinator.async_request_refresh = AsyncMock()
+    with _advertised(1, conn):
+        await _tank_check(hass, entry)
+        await _tank_check(hass, entry)
+    coordinator.async_request_refresh.assert_awaited_once()
+    assert coordinator._next_poll_reason == RECOVERY_CHECK_REASON and conn.recheck_wanted is False
+    assert f"{PUMP_SERIAL} is advertising again after a failure -- checking it now" in caplog.text
+
+
+async def test_bluetooth_only_tank_check_recovers_after_a_failure(hass):
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    coordinator = MobiusDeviceCoordinator(
+        hass, entry, _make_registry(hass), PUMP_SERIAL, PAN_ID, bluetooth_only=True, on_demand=True,
+    )
+    entry.runtime_data = MobiusRuntimeData(coordinators={PUMP_SERIAL: coordinator}, on_demand=True)
+    conn = coordinator.direct_connection
+    await _failed_check(hass, coordinator, conn)
+    coordinator.async_request_refresh = AsyncMock()
+    with _advertised(1, conn):
+        await _tank_check(hass, entry)
+    coordinator.async_request_refresh.assert_awaited_once()
+
+
+async def test_tank_check_ignores_an_advertisement_from_before_the_failure(hass):
+    entry, _device_id, coordinator, conn = await _on_demand_pump(hass)
+    await _failed_check(hass, coordinator, conn)
+    coordinator.async_request_refresh = AsyncMock()
+    with _advertised(-1, conn):
+        await _tank_check(hass, entry)
+    coordinator.async_request_refresh.assert_not_awaited()
+    assert conn.recheck_wanted is True
+
+
+async def test_tank_check_after_a_failed_recovery_check_does_not_loop(hass):
+    entry, _device_id, coordinator, conn = await _on_demand_pump(hass)
+    await _failed_check(hass, coordinator, conn)
+    with _advertised(1, conn), _patched_link(conn, make_device=_make_fake_pump_device):
+        conn._resolve_current_ble_device.return_value = None  # gone again when connected to
+        await _tank_check(hass, entry)  # the recovery check runs and fails
+        assert coordinator.last_update_success is False and conn.recheck_wanted is False
+        coordinator.async_request_refresh = AsyncMock()
+        await _tank_check(hass, entry)
+    coordinator.async_request_refresh.assert_not_awaited()
+    await coordinator.async_shutdown()  # the refresh debouncer's cooldown timer
+
+
+async def test_tank_check_without_a_failure_checks_nothing(hass):
+    entry, _device_id, coordinator, conn = await _on_demand_pump(hass)
+    conn.recheck_since = 0.0
+    coordinator.async_request_refresh = AsyncMock()
+    with _advertised(1, conn):
+        await _tank_check(hass, entry)
+    coordinator.async_request_refresh.assert_not_awaited()
+
+
 # The clock decides on fresh readings only
 # --------------------------------------------------------------------------
 

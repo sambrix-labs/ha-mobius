@@ -14,8 +14,9 @@ Sambrix fork (github.com/sambrix-labs/ha-mobius) of 0.13.0, for an AI Axis
   updates* must be on. A saved poll interval is kept within the range, so
   an existing entry keeps its old interval until set to 3600 by hand.
 - On demand, the device stays the gateway after a failure; its entities go
-  unavailable at the first failed check, and its next advertisement
-  triggers one check (a failed one does not re-arm it).
+  unavailable at the first failed check (after the 5-min grace, which an
+  hourly check always is), and it is checked once within a minute of
+  advertising again (a failed one does not re-arm it).
 - On demand, the clock is synced only from a fresh reading.
 - Each connect, check and idle disconnect is logged at INFO; a connect to
   a device that isn't advertising at WARNING, with a power-cycle hint.
