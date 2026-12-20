@@ -78,6 +78,8 @@ class MobiusRuntimeData:
     # and whether one is running.
     last_time_sync: Optional[float] = None
     time_sync_running: bool = False
+    # Each device's read_count at the last clock check (_take_fresh_reads()).
+    clock_read_counts: dict[str, int] = field(default_factory=dict)
     # Monotonic time of the tank check's last mesh peer list read
     # (MESH_PEER_REFRESH_INTERVAL).
     last_mesh_refresh: Optional[float] = None
@@ -349,12 +351,26 @@ async def _async_revalidate_tank(hass: HomeAssistant, entry: ConfigEntry, now=No
         await _merge_device_into_entry(hass, entry, peer.serial)
 
 
-def _clock_problems(hass: HomeAssistant, runtime: "MobiusRuntimeData"):
+def _take_fresh_reads(runtime: "MobiusRuntimeData") -> set[str]:
+    """Serials read (MobiusDeviceCoordinator.read_count) since the last
+    call; records them, so each reading is used once."""
+    fresh = set()
+    for serial, coordinator in runtime.coordinators.items():
+        if coordinator.read_count != runtime.clock_read_counts.get(serial, 0):
+            fresh.add(serial)
+            runtime.clock_read_counts[serial] = coordinator.read_count
+    return fresh
+
+
+def _clock_problems(hass: HomeAssistant, runtime: "MobiusRuntimeData", serials: Optional[set[str]] = None):
     """(worst drift as (serial, seconds) or None, time zone mismatch as
-    (serial, device zone) or None) across the tank's devices."""
+    (serial, device zone) or None) across the tank's devices, or only
+    `serials`."""
     worst = None
     mismatch = None
     for serial, coordinator in runtime.coordinators.items():
+        if serials is not None and serial not in serials:
+            continue
         if getattr(coordinator, "data_is_current", True) is False:
             # Last good data kept through failed polls: the drift it shows
             # is from an old read, so it would trigger a sync on every
@@ -379,16 +395,22 @@ async def _async_check_tank_time(hass: HomeAssistant, entry: ConfigEntry) -> Non
     time zone differs from Home Assistant's, sets the tank's time zone and
     time with group writes through the mesh and to each Bluetooth-only
     device (async_tank_broadcast()), like the app's "set time to now". At most once per TIME_SYNC_COOLDOWN;
-    skipped while the entry's TimeSyncSwitch is off.
+    skipped while the entry's TimeSyncSwitch is off. On demand, only
+    readings taken since the last check count, so a stale one never
+    triggers a sync (and a connection) later.
     """
     runtime: MobiusRuntimeData | None = getattr(entry, "runtime_data", None)
-    if runtime is None or not runtime.time_sync_enabled or runtime.time_sync_running:
+    if runtime is None:
+        return
+    # Taken before the checks below: a reading is used at most once, acted on or not.
+    fresh = _take_fresh_reads(runtime)
+    if not runtime.time_sync_enabled or runtime.time_sync_running:
         return
     now = time.monotonic()
     if runtime.last_time_sync is not None and now - runtime.last_time_sync < TIME_SYNC_COOLDOWN.total_seconds():
         return
 
-    worst, mismatch = _clock_problems(hass, runtime)
+    worst, mismatch = _clock_problems(hass, runtime, fresh if runtime.on_demand else None)
     if worst is None and mismatch is None:
         return
     if worst is not None:

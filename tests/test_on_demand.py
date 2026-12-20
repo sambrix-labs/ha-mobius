@@ -746,3 +746,70 @@ async def test_failed_recovery_check_does_not_rearm(hass):
     await hass.async_block_till_done()
     coordinator.async_request_refresh.assert_not_awaited()
     await coordinator.async_shutdown()  # the refresh debouncer's cooldown timer
+
+
+# The clock decides on fresh readings only
+# --------------------------------------------------------------------------
+
+async def _drifting_clock_entry(hass):
+    from tests.test_init import _clock_entry
+
+    await hass.config.async_set_time_zone("Europe/Lisbon")
+    entry, device = _clock_entry(hass, {"clock_drift": 125, "olson_tz": "Europe/Lisbon"}, on_demand=True)
+    return entry, device, entry.runtime_data.coordinators[PUMP_SERIAL]
+
+
+async def test_each_reading_is_used_once(hass):
+    from custom_components.mobius import _async_check_tank_time
+
+    entry, device, coordinator = await _drifting_clock_entry(hass)
+    coordinator.read_count = 1
+    await _async_check_tank_time(hass, entry)
+    assert device.set_time_to_now.await_count == 1
+    entry.runtime_data.last_time_sync = None  # cooldown over
+    await _async_check_tank_time(hass, entry)
+    assert device.set_time_to_now.await_count == 1
+    coordinator.read_count = 2
+    await _async_check_tank_time(hass, entry)
+    assert device.set_time_to_now.await_count == 2
+
+
+async def test_reading_from_the_cooldown_is_not_used_later(hass):
+    import time
+
+    from custom_components.mobius import _async_check_tank_time
+
+    entry, device, coordinator = await _drifting_clock_entry(hass)
+    coordinator.read_count = 1
+    entry.runtime_data.last_time_sync = time.monotonic()
+    await _async_check_tank_time(hass, entry)
+    entry.runtime_data.last_time_sync = None
+    await _async_check_tank_time(hass, entry)
+    device.set_time_to_now.assert_not_awaited()
+
+
+async def test_hourly_check_corrects_the_clock_on_the_same_connection(hass):
+    import dataclasses
+    import time
+
+    from custom_components.mobius import _async_check_tank_time
+
+    def _drifting_pump():
+        device = _make_fake_pump_device()
+        poll = device.get_full_poll_batch.return_value
+        device.get_full_poll_batch.return_value = dataclasses.replace(
+            poll, metadata=dataclasses.replace(poll.metadata, epoch=int(time.time()) - 600),
+        )
+        device.set_time_to_now = AsyncMock()
+        return device
+
+    entry, _device_id, coordinator, conn = await _on_demand_pump(hass)
+    # Wired as in async_setup_entry.
+    entry.async_on_unload(
+        coordinator.async_add_listener(lambda: hass.async_create_task(_async_check_tank_time(hass, entry)))
+    )
+    with _patched_link(conn, make_device=_drifting_pump) as devices:
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()  # the listener's clock check
+    devices[0].set_time_to_now.assert_awaited_once()
+    assert len(devices) == 1

@@ -944,6 +944,9 @@ class MobiusDeviceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # polls (MARK_UNAVAILABLE_AFTER): still shown, but not acted on
         # (__init__.py's clock check).
         self.data_is_current = False
+        # Successful reads so far (not the grace period's kept data), so the
+        # on-demand clock check acts on each reading once.
+        self.read_count = 0
         # Supported attribute ids, read once and again after the device's
         # attribute table changes (see _fetch_all()).
         self._supported_attribute_ids: Optional[set[int]] = None
@@ -982,6 +985,7 @@ class MobiusDeviceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             async with self.async_hold_connection(reason):
                 data = await self._fetch()
+            self.read_count += 1
             self._last_success = dt_util.utcnow()
             self.data_is_current = True
             self._sync_device_registry_info(data)
