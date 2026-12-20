@@ -10,7 +10,7 @@ import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from tests.common import async_fire_time_changed
 
-from custom_components.mobius.const import RECOVERY_CHECK_REASON
+from custom_components.mobius.const import CONNECT_TIMEOUT, RECOVERY_CHECK_REASON
 from custom_components.mobius.coordinator import (
     ConnectFailed, DeviceNotAdvertising, MobiusConnectionManager,
 )
@@ -198,6 +198,54 @@ async def test_unload_disconnect_cancels_the_idle_timer(hass, freezer):
         assert manager._idle_unsub is None
         await _advance(hass, freezer, 11)
         devices[0].disconnect.assert_awaited_once()
+
+
+async def test_unload_disconnect_waits_for_a_running_idle_close(hass, freezer):
+    manager = _manager(hass)
+    release = asyncio.Event()
+    with _patched_link(manager) as devices:
+        await manager.ensure_connected()
+
+        async def _slow_disconnect():
+            await release.wait()
+            devices[0].is_connected = False
+
+        devices[0].disconnect.side_effect = _slow_disconnect
+        await _advance(hass, freezer, 11)
+        devices[0].disconnect.assert_awaited_once()
+
+        unload = hass.async_create_task(manager.disconnect())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not unload.done()
+        release.set()
+        await unload
+        assert devices[0].is_connected is False
+
+
+async def test_hung_idle_close_gives_up_after_the_connect_timeout(hass, freezer):
+    manager = _manager(hass)
+    with _patched_link(manager) as devices:
+        await manager.ensure_connected()
+        devices[0].disconnect.side_effect = asyncio.Event().wait  # never finishes
+        await _advance(hass, freezer, 11)
+        devices[0].disconnect.assert_awaited_once()
+        await _advance(hass, freezer, CONNECT_TIMEOUT + 1)
+
+        async def _operation():
+            async with manager.hold("write_schedule_group"):
+                return await manager.ensure_connected()
+
+        # A background task: async_block_till_done() would wait on a hung one.
+        task = hass.async_create_background_task(_operation(), "operation after a hung close")
+        for _ in range(5):
+            await asyncio.sleep(0)
+        if not task.done():  # cancel, or teardown would hang on them
+            task.cancel()
+            manager._idle_closing.cancel()
+            pytest.fail("ensure_connected() still waits on the hung idle close")
+        assert task.result() is devices[1]
+    await manager.disconnect()
 
 
 async def test_unheld_ensure_connected_still_idles(hass, freezer):

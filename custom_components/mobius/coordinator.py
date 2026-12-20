@@ -428,6 +428,8 @@ class MobiusConnectionManager:
         self._reason = "operation"
         self._idle_unsub: Optional[Callable[[], None]] = None
         self._connected_at: Optional[float] = None
+        # A running idle close, awaited by disconnect().
+        self._idle_closing: Optional[asyncio.Task] = None
         # On demand: the last hold() failed, so the device is checked again
         # when it next advertises.
         self.recheck_wanted = False
@@ -542,7 +544,7 @@ class MobiusConnectionManager:
     @callback
     def _idle_timer_fired(self, _now) -> None:
         self._idle_unsub = None
-        self.hass.async_create_background_task(
+        self._idle_closing = self.hass.async_create_background_task(
             self._async_idle_close(), f"mobius idle close of {self.serial}",
         )
 
@@ -555,10 +557,13 @@ class MobiusConnectionManager:
             # No await before _device is cleared: an ensure_connected()
             # meanwhile waits on the lock and reconnects.
             device, self._device = self._device, None
+            # Bounded: the lock is held, and a hung close would block every
+            # ensure_connected().
             try:
-                await device.disconnect()
+                async with asyncio.timeout(CONNECT_TIMEOUT):
+                    await device.disconnect()
             except Exception as err:
-                _LOGGER.debug("Closing the idle connection to %s raised (ignored): %s", self.serial, err)
+                _LOGGER.debug("Closing the idle connection to %s raised (ignored): %r", self.serial, err)
             _LOGGER.info(
                 "%s: disconnected after %ds idle (held %.1fs)", self.serial,
                 IDLE_DISCONNECT_AFTER.total_seconds(), time.monotonic() - self._connected_at,
@@ -644,6 +649,9 @@ class MobiusConnectionManager:
         closing, self._closing = self._closing, None
         if closing is not None:
             await closing
+        idle_closing, self._idle_closing = self._idle_closing, None
+        if idle_closing is not None:
+            await idle_closing
 
 
 def _supports(supported_attribute_ids: Optional[set], attr_id: int) -> bool:
