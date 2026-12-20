@@ -8,6 +8,33 @@ documentation describes the protocol.
 
 Not affiliated with or endorsed by any of these companies.
 
+## Sambrix fork
+
+A fork of [r3pek/ha-mobius](https://code.r3pek.org/r3pek/ha-mobius) 0.13.0
+for a tank with one device, made because an AI Axis 90 whose Bluetooth hung
+every 0.5-2.5 h under a permanent connection. Install it in HACS as a custom
+repository: `https://github.com/sambrix-labs/ha-mobius`.
+
+- **One device in the tank (the config entry): connect on demand.** The
+  integration connects only to act and closes the link 10 s after the last
+  use. Every action (writes, reads, buttons, clock sync, the hourly check)
+  holds the link while it runs.
+- **Hourly check**: the Poll interval number defaults to, and is capped
+  at, 3600 s. Home Assistant's *Enable polling for updates* (the entry's
+  *System options*) must be on. A saved poll interval is kept within the
+  range, so an entry that existed before the fork keeps its old interval
+  (e.g. 30 s): set the number to 3600 by hand.
+- **Failures**: the device stays the gateway; its entities go unavailable
+  at the first failed check. After a failure, the device's next Bluetooth
+  advertisement triggers one check ("check after advertisement"); if that
+  check fails too, the next advertisement does not trigger another.
+- **Clock**: synced only from a fresh reading.
+- **Log** (logger `custom_components.mobius`): INFO `connected for <reason>
+  in ...`, `<reason> OK -- speed ..., clock off by ...` and `disconnected
+  after 10s idle (held ...)`; WARNING `connect FAILED for <reason>: not
+  advertising -- power-cycle the pump if this repeats`.
+- **Two or more devices in the tank**: exactly the upstream behaviour.
+
 ## Features
 
 - **Automatic discovery** through Home Assistant's Bluetooth integration,
@@ -57,7 +84,7 @@ Not affiliated with or endorsed by any of these companies.
 | Reboot button | Every device | |
 | Firmware update | Devices the Mobius app updates | Checked with the Mobius cloud; install with the app |
 | Scene selection | Tank | |
-| Restart all devices and Refresh all data buttons, Time sync switch, Poll interval (10-300 s) | Tank | |
+| Restart all devices and Refresh all data buttons, Time sync switch, Poll interval (10-300 s; 10-3600 s with one device) | Tank | |
 | Gateway device, Mesh prefix | Tanks with several devices | Diagnostic |
 
 ## Dashboard cards

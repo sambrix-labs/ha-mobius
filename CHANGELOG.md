@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.13.0+sambrix.1
+
+Sambrix fork (github.com/sambrix-labs/ha-mobius) of 0.13.0, for an AI Axis
+90 whose Bluetooth hung every 0.5-2.5 h under a permanent connection.
+
+- A tank with one device connects on demand: only to act, closing the link
+  10 s after the last use; every action (writes, reads, buttons, clock
+  sync, the hourly check) holds the link while it runs. Tanks with two or
+  more devices behave exactly as upstream.
+- On demand, the device is checked every hour: the Poll interval number
+  defaults to and is capped at 3600 s, and the entry's *Enable polling for
+  updates* must be on. A saved poll interval is kept within the range, so
+  an existing entry keeps its old interval until set to 3600 by hand.
+- On demand, the device stays the gateway after a failure; its entities go
+  unavailable at the first failed check, and its next advertisement
+  triggers one check (a failed one does not re-arm it).
+- On demand, the clock is synced only from a fresh reading.
+- Each connect, check and idle disconnect is logged at INFO; a connect to
+  a device that isn't advertising at WARNING, with a power-cycle hint.
+
 ## 0.13.0
 
 - Requires python-mobius 0.13.0.
