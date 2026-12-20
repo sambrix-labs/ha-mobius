@@ -411,7 +411,7 @@ async def _async_check_tank_time(hass: HomeAssistant, entry: ConfigEntry) -> Non
     runtime.time_sync_running = True
     runtime.last_time_sync = now
     try:
-        sent, errors = await async_tank_broadcast(runtime.coordinators.values(), sync)
+        sent, errors = await async_tank_broadcast(runtime.coordinators.values(), sync, reason="clock sync")
     finally:
         runtime.time_sync_running = False
     if errors:

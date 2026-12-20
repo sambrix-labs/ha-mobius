@@ -422,7 +422,8 @@ async def _member_schedule_command(
         return
     error_prefix = error_prefix.format(serial=serial)
     try:
-        result = await handler(serial, coordinator, support == "light")
+        async with coordinator.async_hold_connection(msg["type"].removeprefix(f"{DOMAIN}/")):
+            result = await handler(serial, coordinator, support == "light")
     except HomeAssistantError as e:
         if not device_errors:
             connection.send_error(msg["id"], error_code, f"{error_prefix}: {e}")

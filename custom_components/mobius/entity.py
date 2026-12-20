@@ -141,10 +141,12 @@ async def async_run_on_device(
     relayed). Errors are raised as HomeAssistantError(f"{failure}: {err}").
 
     The action may have written a setting that is only read every
-    STATIC_REFRESH_INTERVAL, so the next poll reads those again."""
+    STATIC_REFRESH_INTERVAL, so the next poll reads those again. The link is
+    held while it runs, named by the failure text's action."""
     try:
-        device = await coordinator.async_get_connected_device()
-        result = await action(device)
+        async with coordinator.async_hold_connection(failure.removeprefix("Failed to ")):
+            device = await coordinator.async_get_connected_device()
+            result = await action(device)
     except HomeAssistantError:
         raise
     except Exception as err:

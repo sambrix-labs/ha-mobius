@@ -6,6 +6,7 @@ device and every light in its schedule group.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any, Awaitable, Callable
 
@@ -124,15 +125,18 @@ async def _min_group_capacity(members: list[Member], which: int) -> int | None:
     return await min_schedule_capacity([device for _serial, _coordinator, device in members], which)
 
 
-async def _resolve_group(hass: HomeAssistant, device_id: str) -> tuple[str, MobiusDeviceCoordinator, str, list[Member]]:
+@contextlib.asynccontextmanager
+async def _resolved_group(hass: HomeAssistant, device_id: str, reason: str):
     """(target_serial, target_coordinator, support, members) for a device
-    registry id."""
+    registry id, with the target's link held (named `reason`) until the
+    block ends, so the refresh after a write starts on the same link."""
     try:
         target_serial, _runtime, target_coordinator = _resolve_member(hass, device_id)
     except ScheduleGroupError as e:
         raise HomeAssistantError(e.message) from e
-    support, members = await _live_group_members(hass, target_serial, target_coordinator)
-    return target_serial, target_coordinator, support, members
+    async with target_coordinator.async_hold_connection(reason):
+        support, members = await _live_group_members(hass, target_serial, target_coordinator)
+        yield target_serial, target_coordinator, support, members
 
 
 async def _write_to_members(
@@ -188,38 +192,39 @@ async def async_handle_write_schedule_group(hass: HomeAssistant, call: ServiceCa
     in its schedule group (never to only part of a group). Schedule2 isn't
     supported yet."""
     points_dict = call.data["points"]
-    _target_serial, target_coordinator, support, members = await _resolve_group(hass, call.data["device_id"])
+    async with _resolved_group(hass, call.data["device_id"], SERVICE_WRITE_SCHEDULE_GROUP) as (
+        _target_serial, target_coordinator, support, members,
+    ):
+        if support == "light":
+            channels_by_serial = {
+                serial: set((coordinator.data or {}).get("channels") or [])
+                for serial, coordinator, _device in members
+            }
+            points = light_schedule_from_dict(points_dict)
+        else:
+            _untranslate_parent_serial_to_master(points_dict, target_coordinator)
+            points = pump_schedule_from_dict(points_dict)
 
-    if support == "light":
-        channels_by_serial = {
-            serial: set((coordinator.data or {}).get("channels") or [])
-            for serial, coordinator, _device in members
-        }
-        points = light_schedule_from_dict(points_dict)
-    else:
-        _untranslate_parent_serial_to_master(points_dict, target_coordinator)
-        points = pump_schedule_from_dict(points_dict)
+        min_capacity = await _min_group_capacity(members, which=1)
+        if min_capacity is not None and len(points) > min_capacity:
+            raise HomeAssistantError(
+                f"{len(points)} point(s) given, but the smallest capacity across "
+                f"{len(members)} device(s) in this group is {min_capacity} -- refusing "
+                f"to write, since some group member(s) would reject this schedule entirely."
+            )
 
-    min_capacity = await _min_group_capacity(members, which=1)
-    if min_capacity is not None and len(points) > min_capacity:
-        raise HomeAssistantError(
-            f"{len(points)} point(s) given, but the smallest capacity across "
-            f"{len(members)} device(s) in this group is {min_capacity} -- refusing "
-            f"to write, since some group member(s) would reject this schedule entirely."
-        )
-
-    if support == "light":
-        # A light rejects a schedule unless every point holds exactly its own
-        # channels, so each device gets the points projected onto the channels
-        # it supports (extras dropped, Brightness always kept). In a group of
-        # different light models this writes each model what it can use.
-        await _write_to_members(
-            members,
-            lambda serial, d: d.set_light_schedule(_project_points_for(points, channels_by_serial[serial]), which=1),
-            "Wrote to",
-        )
-    else:
-        await _write_to_members(members, lambda _serial, d: d.set_pump_schedule(points, which=1), "Wrote to")
+        if support == "light":
+            # A light rejects a schedule unless every point holds exactly its own
+            # channels, so each device gets the points projected onto the channels
+            # it supports (extras dropped, Brightness always kept). In a group of
+            # different light models this writes each model what it can use.
+            await _write_to_members(
+                members,
+                lambda serial, d: d.set_light_schedule(_project_points_for(points, channels_by_serial[serial]), which=1),
+                "Wrote to",
+            )
+        else:
+            await _write_to_members(members, lambda _serial, d: d.set_pump_schedule(points, which=1), "Wrote to")
 
 
 async def async_handle_set_schedule_intensity(hass: HomeAssistant, call: ServiceCall) -> None:
@@ -228,14 +233,16 @@ async def async_handle_set_schedule_intensity(hass: HomeAssistant, call: Service
     06-light-schedule.md) to the target light and every light in its
     schedule group. `intensity` is 0-100 percent. Rejected for pumps.
     """
-    target_serial, _coordinator, support, members = await _resolve_group(hass, call.data["device_id"])
-    if support != "light":
-        raise HomeAssistantError(
-            f"{target_serial} (support={support!r}) has no schedule-level intensity control -- "
-            f"this is a light-only concept."
-        )
-    fraction = call.data["intensity"] / 100.0
-    await _write_to_members(members, lambda _serial, d: d.set_schedule_intensity(fraction, which=1), "Set intensity on")
+    async with _resolved_group(hass, call.data["device_id"], SERVICE_SET_SCHEDULE_INTENSITY) as (
+        target_serial, _coordinator, support, members,
+    ):
+        if support != "light":
+            raise HomeAssistantError(
+                f"{target_serial} (support={support!r}) has no schedule-level intensity control -- "
+                f"this is a light-only concept."
+            )
+        fraction = call.data["intensity"] / 100.0
+        await _write_to_members(members, lambda _serial, d: d.set_schedule_intensity(fraction, which=1), "Set intensity on")
 
 
 def async_register_services(hass: HomeAssistant) -> None:

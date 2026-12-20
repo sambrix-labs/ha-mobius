@@ -67,9 +67,10 @@ from bleak.exc import BleakCharacteristicNotFoundError
 from bleak_retry_connector import clear_cache as clear_bluez_service_cache
 
 from .const import (
-    ADVERTISEMENT_MAX_AGE, BATCH_FAILURE_THRESHOLD, CLOCK_DRIFT_MAX_POLL_SECONDS, CONNECT_TIMEOUT, DOMAIN, GATEWAY_GONE_AFTER,
-    IDLE_DISCONNECT_AFTER, MARK_UNAVAILABLE_AFTER, MESH_LIST_FRESH_FOR_FAILURES, ON_DEMAND_POLL_INTERVAL, POLL_INTERVAL,
-    RECOVERY_CHECK_REASON, RELAY_PROBE_TIMEOUT, STATIC_REFRESH_INTERVAL,
+    ADVERTISEMENT_MAX_AGE, BATCH_FAILURE_THRESHOLD, CHECK_REASON, CLOCK_DRIFT_MAX_POLL_SECONDS, CONNECT_TIMEOUT, DOMAIN,
+    GATEWAY_GONE_AFTER, IDLE_DISCONNECT_AFTER, MARK_UNAVAILABLE_AFTER, MESH_LIST_FRESH_FOR_FAILURES,
+    ON_DEMAND_POLL_INTERVAL, POLL_INTERVAL, RECOVERY_CHECK_REASON, REFRESH_REASON, RELAY_PROBE_TIMEOUT,
+    STATIC_REFRESH_INTERVAL,
 )
 from .gateway_registry import GatewayRegistry, PanGroup, RestartAction, params_with_parent_serial
 
@@ -367,13 +368,15 @@ async def async_tank_broadcast(
     coordinators: Iterable["MobiusDeviceCoordinator"],
     action: Callable[[MobiusDevice], Awaitable[Any]],
     applies: Optional[Callable[["MobiusDeviceCoordinator"], bool]] = None,
+    reason: str = "tank action",
 ) -> tuple[list[str], list[str]]:
     """
     A tank-wide write, sent the way the app sends one: `action` (a group
     write, e.g. start_scene(broadcast=True)) once through the first mesh
     device that accepts it, the gateway first, which reaches every device
     on the mesh; and once on each Bluetooth-only device, which the mesh
-    write doesn't reach. `applies` limits the devices used.
+    write doesn't reach. `applies` limits the devices used; `reason` names
+    the action while each device's link is held.
 
     Returns (serials the action succeeded on, error messages). Mesh errors
     are only reported when every mesh device failed. Never raises.
@@ -389,7 +392,8 @@ async def async_tank_broadcast(
     mesh_errors: list[str] = []
     for coordinator in mesh:
         try:
-            await action(await coordinator.async_get_connected_device())
+            async with coordinator.async_hold_connection(reason):
+                await action(await coordinator.async_get_connected_device())
             sent.append(coordinator.serial)
             mesh_errors = []
             break
@@ -399,7 +403,8 @@ async def async_tank_broadcast(
 
     for coordinator in (c for c in selected if c.bluetooth_only):
         try:
-            await action(await coordinator.async_get_connected_device())
+            async with coordinator.async_hold_connection(reason):
+                await action(await coordinator.async_get_connected_device())
             sent.append(coordinator.serial)
         except Exception as err:
             errors.append(f"{coordinator.serial}: {err}")
@@ -955,13 +960,30 @@ class MobiusDeviceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Read on the first successful poll; neither changes for a device.
         self._primitive_type: Optional[PrimitiveType] = None
         self._model: Optional[Model] = None
+        # A one-shot reason for the next poll's hold (else CHECK_REASON or
+        # REFRESH_REASON).
+        self._next_poll_reason: Optional[str] = None
 
     async def _async_update_data(self) -> dict[str, Any]:
+        connection = self._connection()
+        reason = self._next_poll_reason or (
+            REFRESH_REASON if connection is not None and connection.is_connected else CHECK_REASON
+        )
+        self._next_poll_reason = None
         try:
-            data = await self._fetch()
+            async with self.async_hold_connection(reason):
+                data = await self._fetch()
             self._last_success = dt_util.utcnow()
             self.data_is_current = True
             self._sync_device_registry_info(data)
+            if self.on_demand:
+                speed = (data.get("telemetry") or {}).get("speed_percent")
+                drift = data.get("clock_drift")
+                _LOGGER.info(
+                    "%s: %s OK -- speed %s, clock off by %s", self.serial, reason,
+                    f"{speed:g} %" if speed is not None else "n/a",
+                    f"{drift:+d} s" if drift is not None else "unknown",
+                )
             return data
         except Exception as err:
             now = dt_util.utcnow()
@@ -1005,6 +1027,26 @@ class MobiusDeviceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         updates = {k: v for k, v in wanted.items() if v and getattr(device_entry, k) != v}
         if updates:
             device_registry.async_update_device(device_entry.id, **updates)
+
+    def _connection(self) -> Optional[MobiusConnectionManager]:
+        """The connection this device is reached through: its own when
+        Bluetooth-only, else its group's gateway connection; None when
+        there is none."""
+        if self.bluetooth_only:
+            return self.direct_connection
+        group = self.registry.group(self.pan_id)
+        return group.gateway_connection if group is not None else None
+
+    @contextlib.asynccontextmanager
+    async def async_hold_connection(self, reason: str):
+        """Holds this device's connection (MobiusConnectionManager.hold())
+        while an operation runs; nothing when there is no connection."""
+        connection = self._connection()
+        if connection is None:
+            yield
+            return
+        async with connection.hold(reason):
+            yield
 
     async def async_get_connected_device(self) -> "MobiusDevice":
         """

@@ -98,6 +98,10 @@ IDLE_DISCONNECT_AFTER = timedelta(seconds=10)
 # The reason of the check run when a device that failed advertises again;
 # its own failure doesn't ask for another one.
 RECOVERY_CHECK_REASON = "check after advertisement"
+# The reasons of a scheduled poll and of one while the link is still open
+# from a write (logged on connect and with the poll's result).
+CHECK_REASON = "hourly check"
+REFRESH_REASON = "refresh after write"
 
 # A relayed device whose relay fails while it isn't advertising is only
 # counted as failing when the mesh peer list read this recently still

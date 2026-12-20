@@ -14,15 +14,20 @@ from tests.common import (
     MockConfigEntry, async_fire_time_changed, async_get_persistent_notifications, mock_restore_cache_with_extra_data,
 )
 
-from custom_components.mobius import _is_on_demand
+from custom_components.mobius import MobiusRuntimeData, _is_on_demand
 from custom_components.mobius.const import (
     CONF_DEVICES, CONF_SERIAL, CONNECT_TIMEOUT, DOMAIN, POLL_INTERVAL, RECOVERY_CHECK_REASON,
 )
 from custom_components.mobius.coordinator import (
     ConnectFailed, DeviceNotAdvertising, MobiusConnectionManager, MobiusDeviceCoordinator,
 )
-from tests.test_coordinator import PAN_ID, PUMP_SERIAL, _make_registry
+from custom_components.mobius.coordinator import async_tank_broadcast
+from custom_components.mobius.entity import async_run_on_device
+from custom_components.mobius.services import async_handle_write_schedule_group
+from custom_components.mobius.websocket_api import handle_read_schedule_group
+from tests.test_coordinator import PAN_ID, PUMP_SERIAL, _make_fake_pump_device, _make_registry
 from tests.test_number import _pump_entry
+from tests.test_services import _call, _pump_points_dict, _register_real_device
 
 
 def _fake_link_device(device=None) -> MagicMock:
@@ -444,3 +449,137 @@ async def test_on_demand_restored_interval_is_kept_within_range(hass, restored, 
     async with _pump_entry(hass) as (entry, _device):
         assert float(hass.states.get("number.mock_title_poll_interval").state) == expected
         assert entry.runtime_data.coordinators[PUMP_SERIAL].update_interval == timedelta(seconds=expected)
+
+
+# --------------------------------------------------------------------------
+# Every operation holds the link
+# --------------------------------------------------------------------------
+
+def _pump_with_writes() -> MagicMock:
+    device = _make_fake_pump_device()
+    device.set_pump_schedule = AsyncMock()
+    return device
+
+
+async def _on_demand_pump(hass):
+    """An on-demand one-device pump tank, set up without the integration:
+    (entry, pump device_id, coordinator, gateway connection)."""
+    entry = MockConfigEntry(domain=DOMAIN, data={}, unique_id=f"test-{PAN_ID:04x}")
+    entry.add_to_hass(hass)
+    device_id = _register_real_device(hass, entry, PUMP_SERIAL)
+    registry = _make_registry(hass)
+    group = await registry.join(PAN_ID, PUMP_SERIAL, rssi=-50, prefer_as_gateway=True, on_demand=True)
+    coordinator = MobiusDeviceCoordinator(hass, entry, registry, PUMP_SERIAL, PAN_ID, on_demand=True)
+    entry.runtime_data = MobiusRuntimeData(coordinators={PUMP_SERIAL: coordinator}, on_demand=True)
+    return entry, device_id, coordinator, group.gateway_connection
+
+
+async def test_poll_reason_and_check_line(hass, caplog):
+    _entry, _device_id, coordinator, conn = await _on_demand_pump(hass)
+    with _patched_link(conn, make_device=_make_fake_pump_device) as devices:
+        await coordinator.async_refresh()
+        assert coordinator.last_update_success
+        assert "connected for hourly check in" in caplog.text
+        assert "hourly check OK -- speed 44.7 %, clock off by" in caplog.text
+        await coordinator.async_refresh()  # link still open: a refresh after a write
+        assert "refresh after write OK -- speed 44.7 %" in caplog.text
+        assert len(devices) == 1
+
+
+async def test_poll_reason_comes_from_next_poll_reason_once(hass, caplog):
+    _entry, _device_id, coordinator, conn = await _on_demand_pump(hass)
+    coordinator._next_poll_reason = RECOVERY_CHECK_REASON
+    with _patched_link(conn, make_device=_make_fake_pump_device):
+        await coordinator.async_refresh()
+    assert f"connected for {RECOVERY_CHECK_REASON} in" in caplog.text
+    assert f"{RECOVERY_CHECK_REASON} OK -- speed" in caplog.text
+    assert coordinator._next_poll_reason is None
+
+
+async def test_held_mode_poll_logs_no_check_line(hass, caplog):
+    registry = _make_registry(hass)
+    group = await registry.join(PAN_ID, PUMP_SERIAL, rssi=-50, prefer_as_gateway=True)
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    coordinator = MobiusDeviceCoordinator(hass, entry, registry, PUMP_SERIAL, PAN_ID)
+    with _patched_link(group.gateway_connection, make_device=_make_fake_pump_device):
+        await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    assert " OK -- speed" not in caplog.text
+
+
+async def test_write_and_its_refresh_share_one_connection(hass, freezer):
+    _entry, device_id, coordinator, conn = await _on_demand_pump(hass)
+    with _patched_link(conn, make_device=_pump_with_writes) as devices:
+        await async_handle_write_schedule_group(hass, _call(device_id, _pump_points_dict()))
+        await hass.async_block_till_done()  # the refresh after the write runs
+        assert len(devices) == 1
+        devices[0].set_pump_schedule.assert_awaited_once()
+        devices[0].get_full_poll_batch.assert_awaited()
+        await _advance(hass, freezer, 11)
+        devices[0].disconnect.assert_awaited_once()
+
+
+async def test_a_slow_write_is_never_cut(hass, freezer):
+    _entry, device_id, coordinator, conn = await _on_demand_pump(hass)
+    writing, released = asyncio.Event(), asyncio.Event()
+
+    async def _slow_write(*_args, **_kwargs):
+        writing.set()
+        await released.wait()
+
+    def _slow_pump():
+        device = _pump_with_writes()
+        device.set_pump_schedule = AsyncMock(side_effect=_slow_write)
+        return device
+
+    with _patched_link(conn, make_device=_slow_pump) as devices:
+        # Not a Home Assistant task: async_block_till_done() would wait for it.
+        write = asyncio.create_task(async_handle_write_schedule_group(hass, _call(device_id, _pump_points_dict())))
+        await writing.wait()
+        await _advance(hass, freezer, 60)
+        assert len(devices) == 1
+        devices[0].disconnect.assert_not_awaited()
+        released.set()
+        await write
+        await hass.async_block_till_done()
+        await _advance(hass, freezer, 11)
+        devices[0].disconnect.assert_awaited_once()
+
+
+async def test_entity_action_holds_with_its_reason():
+    coordinator = MagicMock()
+    coordinator.async_get_connected_device = AsyncMock()
+    action = AsyncMock()
+    await async_run_on_device(coordinator, action, "Failed to reboot X")
+    coordinator.async_hold_connection.assert_called_once_with("reboot X")
+    action.assert_awaited_once()
+
+
+async def test_tank_broadcast_holds_each_device_it_uses():
+    coordinator = MagicMock(bluetooth_only=False, serial=PUMP_SERIAL)
+    coordinator.async_get_connected_device = AsyncMock()
+    sent, errors = await async_tank_broadcast([coordinator], AsyncMock(), reason="clock sync")
+    assert (sent, errors) == ([PUMP_SERIAL], [])
+    coordinator.async_hold_connection.assert_called_once_with("clock sync")
+
+
+async def test_read_schedule_group_holds_the_link(hass):
+    from tests.test_websocket_api import _fake_pump_device, _member_device_id, _pump_data, _setup_tank
+
+    entry, _tank_device_id = _setup_tank(hass, {"SN1": _pump_data("Pump")})
+    coordinator = entry.runtime_data.coordinators["SN1"]
+    coordinator.async_get_connected_device = AsyncMock(return_value=_fake_pump_device([]))
+    coordinator.async_hold_connection = MagicMock()
+    connection = MagicMock()
+    msg = {"id": 1, "type": "mobius/read_schedule_group", "device_id": _member_device_id(hass, entry.entry_id, "SN1")}
+    await handle_read_schedule_group.__wrapped__(hass, connection, msg)
+    connection.send_error.assert_not_called()
+    coordinator.async_hold_connection.assert_called_once_with("read_schedule_group")
+
+
+async def test_hold_without_a_gateway_is_a_no_op(hass):
+    coordinator = MobiusDeviceCoordinator(hass, MagicMock(), _make_registry(hass), PUMP_SERIAL, PAN_ID, on_demand=True)
+    assert coordinator._connection() is None
+    async with coordinator.async_hold_connection("x"):
+        pass
