@@ -9,7 +9,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
-from tests.common import MockConfigEntry, async_fire_time_changed, async_get_persistent_notifications
+from homeassistant.core import State
+from tests.common import (
+    MockConfigEntry, async_fire_time_changed, async_get_persistent_notifications, mock_restore_cache_with_extra_data,
+)
 
 from custom_components.mobius import _is_on_demand
 from custom_components.mobius.const import (
@@ -417,3 +420,27 @@ async def test_tank_check_rejoin_keeps_the_tank_on_demand(hass):
         await _async_revalidate_tank(hass, entry)
         await hass.async_block_till_done()  # the election runs in the background
         assert group.gateway_connection.on_demand is True
+
+
+def _restore_poll_interval(hass, seconds) -> None:
+    mock_restore_cache_with_extra_data(hass, [(
+        State("number.mock_title_poll_interval", str(seconds)),
+        {"native_value": seconds, "native_min_value": 10, "native_max_value": 3600,
+         "native_step": 5, "native_unit_of_measurement": "s"},
+    )])
+
+
+@pytest.mark.held_connection
+async def test_held_mode_clamps_a_restored_interval_to_its_max(hass):
+    _restore_poll_interval(hass, 3600.0)
+    async with _pump_entry(hass) as (entry, _device):
+        assert float(hass.states.get("number.mock_title_poll_interval").state) == 300.0
+        assert entry.runtime_data.coordinators[PUMP_SERIAL].update_interval == timedelta(seconds=300)
+
+
+@pytest.mark.parametrize(("restored", "expected"), [(5.0, 10.0), (1800.0, 1800.0)])
+async def test_on_demand_restored_interval_is_kept_within_range(hass, restored, expected):
+    _restore_poll_interval(hass, restored)
+    async with _pump_entry(hass) as (entry, _device):
+        assert float(hass.states.get("number.mock_title_poll_interval").state) == expected
+        assert entry.runtime_data.coordinators[PUMP_SERIAL].update_interval == timedelta(seconds=expected)

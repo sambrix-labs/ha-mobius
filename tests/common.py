@@ -7,11 +7,14 @@ hacs.json's minimum is 2026.11."""
 
 try:
     from pytest_homeassistant.common import (
-        MockConfigEntry, async_fire_time_changed, async_get_persistent_notifications,
+        MockConfigEntry, async_fire_time_changed, async_get_persistent_notifications, mock_restore_cache_with_extra_data,
     )
 except ImportError:
     from pytest_homeassistant_custom_component.common import (  # type: ignore[no-redef]
-        MockConfigEntry, async_fire_time_changed, async_get_persistent_notifications,
+        MockConfigEntry, async_fire_time_changed, async_get_persistent_notifications, mock_restore_cache_with_extra_data,
     )
 
-__all__ = ["MockConfigEntry", "async_fire_time_changed", "async_get_persistent_notifications"]
+__all__ = [
+    "MockConfigEntry", "async_fire_time_changed", "async_get_persistent_notifications",
+    "mock_restore_cache_with_extra_data",
+]

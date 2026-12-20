@@ -27,11 +27,12 @@ from .entity import async_add_device_entities, async_run_on_device, entry_tank_i
 
 _LOGGER = logging.getLogger(__name__)
 
-# The maximum equals MARK_UNAVAILABLE_AFTER: a longer interval would make a
-# device unavailable after a single failed poll.
+# The held maximum equals MARK_UNAVAILABLE_AFTER: a longer interval would make
+# a device unavailable after a single failed poll.
 MIN_POLL_INTERVAL_SECONDS = 10
 MAX_POLL_INTERVAL_SECONDS = 300
-# A one-device tank connects only on demand, so it checks far less often.
+# A one-device tank connects only on demand, so it checks far less often and
+# accepts that one failed check makes it unavailable.
 ON_DEMAND_MAX_POLL_INTERVAL_SECONDS = 3600
 
 
@@ -74,7 +75,8 @@ class PollIntervalNumber(RestoreNumber):
         await super().async_added_to_hass()
         last_data = await self.async_get_last_number_data()
         if last_data is not None and last_data.native_value is not None:
-            self._attr_native_value = last_data.native_value
+            # Saved under the other mode (on demand <-> held), it may be out of this mode's range.
+            self._attr_native_value = min(max(last_data.native_value, self.native_min_value), self.native_max_value)
             self._apply_to_coordinators(self._attr_native_value)
 
     async def async_set_native_value(self, value: float) -> None:

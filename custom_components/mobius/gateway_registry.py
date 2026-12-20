@@ -287,6 +287,7 @@ class GatewayRegistry:
         """
         group = self._group_for(pan_id)
         async with group.lock:
+            # Set on every join: each caller must pass the entry's mode, or a one-device tank goes back to held.
             group.on_demand = on_demand
             existing = group.members.get(serial)
             if existing is not None:
