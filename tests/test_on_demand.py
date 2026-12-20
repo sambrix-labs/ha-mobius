@@ -16,7 +16,8 @@ from tests.common import (
 
 from custom_components.mobius import MobiusRuntimeData, _is_on_demand
 from custom_components.mobius.const import (
-    CONF_DEVICES, CONF_SERIAL, CONNECT_TIMEOUT, DOMAIN, POLL_INTERVAL, RECOVERY_CHECK_REASON,
+    CONF_DEVICES, CONF_SERIAL, CONNECT_TIMEOUT, DOMAIN, GATEWAY_FAILURE_THRESHOLD, POLL_INTERVAL,
+    RECOVERY_CHECK_REASON,
 )
 from custom_components.mobius.coordinator import (
     ConnectFailed, DeviceNotAdvertising, MobiusConnectionManager, MobiusDeviceCoordinator,
@@ -615,3 +616,133 @@ async def test_hold_without_a_gateway_is_a_no_op(hass):
     assert coordinator._connection() is None
     async with coordinator.async_hold_connection("x"):
         pass
+
+
+async def test_failures_never_drop_the_only_gateway(hass):
+    registry = _make_registry(hass)
+    group = await registry.join(PAN_ID, PUMP_SERIAL, rssi=-50, prefer_as_gateway=True, on_demand=True)
+    conn = group.gateway_connection
+    for _ in range(3):
+        assert await registry.record_gateway_failure(PAN_ID, group.generation, gone=True) is False
+    assert group.gateway_serial == PUMP_SERIAL and group.gateway_connection is conn and not conn.retired
+    assert group.consecutive_gateway_failures == 3
+
+
+async def test_failed_hourly_check_goes_unavailable_and_keeps_the_gateway(hass, freezer):
+    _entry, _device_id, coordinator, conn = await _on_demand_pump(hass)
+    with _patched_link(conn, make_device=_make_fake_pump_device):
+        await coordinator.async_refresh()
+        assert coordinator.last_update_success
+        conn._resolve_current_ble_device.return_value = None  # not advertising from now on
+        for _ in range(GATEWAY_FAILURE_THRESHOLD):  # enough failed checks to promote in held mode
+            await _advance(hass, freezer, 3600)
+            await coordinator.async_refresh()
+            assert coordinator.last_update_success is False
+    assert coordinator.registry.group(PAN_ID).gateway_serial == PUMP_SERIAL
+
+
+async def test_tank_check_leaves_an_idle_closed_gateway_alone(hass):
+    from custom_components.mobius import _async_revalidate_tank
+    from custom_components.mobius.const import CONF_PAN_ID
+    from tests.test_init import _make_registry_with_gateway
+
+    registry, group = _make_registry_with_gateway(hass, PAN_ID, PUMP_SERIAL, [])
+    fake_device = group.gateway_connection._device
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_PAN_ID: PAN_ID, CONF_DEVICES: [{CONF_SERIAL: PUMP_SERIAL}]})
+    entry.add_to_hass(hass)
+    entry.runtime_data = MobiusRuntimeData(on_demand=True)
+
+    group.gateway_connection._device = None  # closed between operations
+    with patch("custom_components.mobius._find_in_bluetooth_cache", return_value=None), \
+            patch("custom_components.mobius.bluetooth.async_request_active_scan", AsyncMock()) as scan, \
+            patch.object(registry, "join", AsyncMock()) as join:
+        await _async_revalidate_tank(hass, entry)
+        group.gateway_connection._device = fake_device  # open for an operation
+        await _async_revalidate_tank(hass, entry)
+    scan.assert_not_awaited()
+    join.assert_not_called()
+    group.gateway_connection.ensure_connected.assert_not_awaited()
+    fake_device.discover_mesh_peers_auto.assert_not_awaited()
+
+
+def _capture_advertisement_callback(hass, entry, coordinator):
+    """The callback _async_watch_advertisements() registers with Home
+    Assistant's Bluetooth, for feeding it advertisements."""
+    from custom_components.mobius import _async_watch_advertisements
+
+    callbacks = []
+
+    def fake_register(_hass, cb, _matcher, _mode):
+        callbacks.append(cb)
+        return lambda: None
+
+    with patch("custom_components.mobius.bluetooth.async_register_callback", side_effect=fake_register):
+        _async_watch_advertisements(hass, entry, {PUMP_SERIAL: coordinator})
+    return callbacks[0]
+
+
+def _pump_advertisement():
+    from tests.test_config_flow import _make_discovery_info
+    from tests.test_coordinator import PUMP_ADDRESS, REAL_PUMP_PAYLOAD
+
+    return _make_discovery_info(PUMP_ADDRESS, REAL_PUMP_PAYLOAD)
+
+
+async def test_advertisement_after_a_failure_triggers_one_check(hass, caplog):
+    entry, _device_id, coordinator, conn = await _on_demand_pump(hass)
+    on_advertisement = _capture_advertisement_callback(hass, entry, coordinator)
+    conn.recheck_wanted = True
+    coordinator.async_request_refresh = AsyncMock()
+    on_advertisement(_pump_advertisement(), None)  # the gateway's own advertisement
+    on_advertisement(_pump_advertisement(), None)
+    await hass.async_block_till_done()
+    coordinator.async_request_refresh.assert_awaited_once()
+    assert coordinator._next_poll_reason == RECOVERY_CHECK_REASON and conn.recheck_wanted is False
+    assert f"{PUMP_SERIAL} is advertising again after a failure -- checking it now" in caplog.text
+
+
+async def test_absent_device_advertising_after_a_failure_is_checked_once(hass):
+    coordinator = MobiusDeviceCoordinator(
+        hass, MagicMock(), _make_registry(hass), PUMP_SERIAL, PAN_ID, bluetooth_only=True, on_demand=True,
+    )
+    coordinator.absent = True
+    coordinator.direct_connection.recheck_wanted = True
+    coordinator.async_request_refresh = AsyncMock()
+    coordinator.async_seen_advertising()
+    await hass.async_block_till_done()
+    coordinator.async_request_refresh.assert_awaited_once()
+    assert not coordinator.absent and coordinator._next_poll_reason == RECOVERY_CHECK_REASON
+
+
+async def test_no_check_on_advertisement_in_normal_running(hass):
+    _entry, _device_id, coordinator, _conn = await _on_demand_pump(hass)
+    coordinator.async_request_refresh = AsyncMock()
+    coordinator.async_seen_advertising()
+
+    registry = _make_registry(hass)
+    group = await registry.join(PAN_ID, PUMP_SERIAL, rssi=-50, prefer_as_gateway=True)
+    held = MobiusDeviceCoordinator(hass, MagicMock(), registry, PUMP_SERIAL, PAN_ID)
+    held.async_request_refresh = AsyncMock()
+    group.gateway_connection.recheck_wanted = True
+    held.async_seen_advertising()
+    await hass.async_block_till_done()
+
+    coordinator.async_request_refresh.assert_not_awaited()
+    held.async_request_refresh.assert_not_awaited()
+    assert held._next_poll_reason is None
+
+
+async def test_failed_recovery_check_does_not_rearm(hass):
+    _entry, _device_id, coordinator, conn = await _on_demand_pump(hass)
+    conn.recheck_wanted = True
+    with _patched_link(conn, make_device=_make_fake_pump_device):
+        conn._resolve_current_ble_device.return_value = None  # still not advertising when connected to
+        coordinator.async_seen_advertising()
+        await hass.async_block_till_done()  # the check runs and fails
+    assert coordinator.last_update_success is False and conn.recheck_wanted is False
+
+    coordinator.async_request_refresh = AsyncMock()
+    coordinator.async_seen_advertising()
+    await hass.async_block_till_done()
+    coordinator.async_request_refresh.assert_not_awaited()
+    await coordinator.async_shutdown()  # the refresh debouncer's cooldown timer

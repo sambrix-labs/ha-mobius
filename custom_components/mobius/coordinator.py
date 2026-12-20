@@ -1239,7 +1239,14 @@ class MobiusDeviceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def async_seen_advertising(self) -> None:
         """An advertisement of this device was received: an absent device is
         polled again right away, and the tank's mesh peer list is read at
-        its next check."""
+        its next check. On demand, after a failure, one check runs at once."""
+        connection = self._connection() if self.on_demand else None
+        if connection is not None and connection.recheck_wanted:
+            connection.recheck_wanted = False
+            self._next_poll_reason = RECOVERY_CHECK_REASON
+            _LOGGER.info("%s is advertising again after a failure -- checking it now", self.serial)
+            if not self.absent:  # an absent device gets its poll below
+                self.hass.async_create_task(self.async_request_refresh())
         if not self.absent:
             return
         self._set_absent(False, "advertising")

@@ -537,6 +537,13 @@ class GatewayRegistry:
                 )
                 return False
             group.consecutive_gateway_failures += 1
+            if group.on_demand:
+                # A one-device tank has no other member to promote.
+                _LOGGER.debug(
+                    "Gateway %r for pan_id %#06x failed (%d in a row) -- on demand, it stays the gateway",
+                    group.gateway_serial, pan_id, group.consecutive_gateway_failures,
+                )
+                return False
             if gone:
                 await self._promote_away_from_current_gateway(
                     group, "is disconnected and not advertising (powered off or out of range)",

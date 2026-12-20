@@ -471,6 +471,7 @@ async def test_flow_sensor_converts_min_max_to_the_effective_display_unit(hass):
     assert attrs["flow_reliable"] is True
 
 
+@pytest.mark.held_connection
 async def test_mesh_address_sensor_carries_last_seen_as_an_attribute(hass):
     """End-to-end confirmation that mesh last-seen is now a plain
     attribute of the mesh_address sensor -- not its own entity (folded

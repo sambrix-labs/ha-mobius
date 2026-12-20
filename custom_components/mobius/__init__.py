@@ -255,6 +255,10 @@ async def _async_revalidate_tank(hass: HomeAssistant, entry: ConfigEntry, now=No
             "picked up by that device's own next regular poll cycle)", entry.title,
         )
         return
+    # On demand the link is closed between operations and the one device
+    # has no peers: no mesh read, no active scan.
+    if runtime is not None and runtime.on_demand:
+        return
 
     # The mesh peer list is read less often than the rest of the check runs
     # (a failed read is retried at the next check).
