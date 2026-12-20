@@ -332,9 +332,41 @@ async def test_recheck_flag_rules(hass):
     assert manager.recheck_wanted is False
 
     manager.recheck_wanted = True
-    async with manager.hold("hourly check"):
-        pass
+    with _patched_link(manager):
+        async with manager.hold("hourly check"):
+            await manager.ensure_connected()
     assert manager.recheck_wanted is False
+    await manager.disconnect()
+
+
+async def test_hold_that_never_used_the_link_keeps_the_recheck(hass):
+    manager = _manager(hass)
+    manager.recheck_wanted = True
+    async with manager.hold("read_schedule_group"):  # answered from the cache
+        pass
+    assert manager.recheck_wanted is True
+
+
+async def test_refusal_before_connecting_is_no_failure(hass, caplog):
+    manager = _manager(hass)
+    for wanted in (False, True):
+        manager.recheck_wanted = wanted
+        with pytest.raises(ValueError):
+            async with manager.hold("write_schedule_group"):
+                raise ValueError("too many points")
+        assert manager.recheck_wanted is wanted
+    assert "FAILED" not in caplog.text
+
+
+async def test_overlapping_holds_share_the_use_of_the_link(hass):
+    manager = _manager(hass)
+    manager.recheck_wanted = True
+    with _patched_link(manager):
+        async with manager.hold("write_schedule_group"):
+            async with manager.hold("refresh after write"):
+                await manager.ensure_connected()
+    assert manager.recheck_wanted is False
+    await manager.disconnect()
 
 
 async def test_held_mode_never_idles_or_logs(hass, freezer, caplog):

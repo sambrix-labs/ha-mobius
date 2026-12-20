@@ -438,6 +438,9 @@ class MobiusConnectionManager:
         # On demand: the last hold() failed, so the device is checked again
         # when it next advertises.
         self.recheck_wanted = False
+        # ensure_connected() was called during the current run of hold()s:
+        # only then does their outcome say anything about the link.
+        self._touched = False
         self._device: Optional[MobiusDevice] = None
         # Coordinators relaying through this gateway must not reconnect it
         # concurrently.
@@ -503,15 +506,19 @@ class MobiusConnectionManager:
     async def hold(self, reason: str):
         """Keeps the link open (no idle close) while an operation runs;
         doesn't connect. On demand, a failure is logged and asks for a
-        recheck."""
+        recheck. An operation that never asked for the link (a cached read,
+        a refusal before connecting) doesn't change the recheck."""
         self._cancel_idle_close()
         if self._users == 0:
             self._reason = reason
+            self._touched = False
         self._users += 1
         try:
             yield
         except Exception as err:
-            if self.on_demand:
+            if self.on_demand and not self._touched:
+                _LOGGER.debug("%s: %s refused before connecting: %s", self.serial, reason, err)
+            elif self.on_demand:
                 if isinstance(err, DeviceNotAdvertising):
                     _LOGGER.warning(
                         "%s: connect FAILED for %s: not advertising -- power-cycle the pump if this repeats",
@@ -525,7 +532,7 @@ class MobiusConnectionManager:
                     self.recheck_wanted = True
             raise
         else:
-            if self.on_demand:
+            if self.on_demand and self._touched:
                 self.recheck_wanted = False
         finally:
             self._users -= 1
@@ -579,6 +586,8 @@ class MobiusConnectionManager:
         resolved from the serial via Home Assistant's Bluetooth cache) if
         needed. acquire_semaphore=False: the caller already holds the
         shared connection semaphore."""
+        if self._users:
+            self._touched = True
         if self.is_connected:
             self._arm_idle_close()
             return self._device
