@@ -1,7 +1,7 @@
 # Connect on demand for a one-device tank — design
 
 Fork: `sambrix-labs/ha-mobius` (from r3pek/ha-mobius v0.13.0, caa77f0; upstream's home is code.r3pek.org, GitHub is
-its mirror). Owner: Godwin. Status: draft for approval, 2026-12-20.
+its mirror). Owner: Godwin. Status: for approval, 2026-12-20 (builder check done; answers folded in, marked *my call*).
 
 ## Why
 
@@ -103,10 +103,25 @@ In `MobiusConnectionManager` (coordinator.py), on-demand mode only:
 
 - After a write the integration already requests a refresh (`services.py` `_after_write`, entity actions) — a full poll
   on the same connection; the portal's "did it really stop?" check reads that. Unchanged.
+- The refresh after a write already shows the new speed: live on 2026-12-19 the speed sensor changed in the same
+  second as the write (pause 07:51:09 → 0.0 at 07:51:09; resume 07:51:22 → 60.0 at 07:51:22). So no second refresh is
+  added (*my call; if the live test shows a lag, add one refresh ~90 s after a write*). A speed change made outside the
+  portal (myAI) is seen only at the next check — accepted: myAI is deleted.
 - `read_schedule_group` keeps its 60-s cache; otherwise it connects on demand.
 - Between checks the entities show the last good reading and stay available (as with polling off today). A failed
   hourly check (or failed refresh after a write) follows the existing grace logic: unavailable once the last success is
   older than `MARK_UNAVAILABLE_AFTER` (5 min) — i.e. on the first failure, since the previous success is ~1 h old.
+
+- **Back after a failure (my call):** once a check or operation has failed, the pump's next advertisement (HA's
+  Bluetooth callback — an event, not a timer) triggers **one** check, so after Godwin power-cycles the pump the entities
+  and the portal's alert recover within seconds instead of waiting up to an hour. Only after a failure; never in normal
+  running.
+- **The only gateway is never dropped (my call):** in on-demand mode a failed connect or operation marks the pump
+  unreachable (entities unavailable after the grace, as above) but keeps it as the tank's gateway — no promotion away, no
+  "no gateway" state — so the next portal write or check simply tries to connect again. `gateway_registry.py` changes
+  only for this.
+- A new hang is noticed at the next hourly check or the next write, whichever comes first (up to 1 h; today ~1 min) —
+  the price of not holding the link (Godwin chose hourly, 2026-12-20).
 
 ### 5. Clock
 
