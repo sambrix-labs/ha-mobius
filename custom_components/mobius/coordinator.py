@@ -48,9 +48,10 @@ from typing import Any, Awaitable, Callable, Iterable, Optional, TypeVar
 
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HassJob, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -67,8 +68,8 @@ from bleak_retry_connector import clear_cache as clear_bluez_service_cache
 
 from .const import (
     ADVERTISEMENT_MAX_AGE, BATCH_FAILURE_THRESHOLD, CLOCK_DRIFT_MAX_POLL_SECONDS, CONNECT_TIMEOUT, DOMAIN, GATEWAY_GONE_AFTER,
-    MARK_UNAVAILABLE_AFTER, MESH_LIST_FRESH_FOR_FAILURES, POLL_INTERVAL, RELAY_PROBE_TIMEOUT,
-    STATIC_REFRESH_INTERVAL,
+    IDLE_DISCONNECT_AFTER, MARK_UNAVAILABLE_AFTER, MESH_LIST_FRESH_FOR_FAILURES, POLL_INTERVAL, RECOVERY_CHECK_REASON,
+    RELAY_PROBE_TIMEOUT, STATIC_REFRESH_INTERVAL,
 )
 from .gateway_registry import GatewayRegistry, PanGroup, RestartAction, params_with_parent_serial
 
@@ -211,6 +212,10 @@ async def _resolve_connectable_ble_device(hass: HomeAssistant, serial: str):
 class DeviceNotAdvertising(UpdateFailed):
     """The device isn't advertising (powered off or out of Bluetooth range),
     so there is nothing to connect to."""
+
+
+class ConnectFailed(UpdateFailed):
+    """The device was advertising but connecting to it failed."""
 
 
 class GatewayReplaced(UpdateFailed):
@@ -410,10 +415,22 @@ class MobiusConnectionManager:
     """The persistent MobiusDevice connection of a pan_id group's gateway,
     shared by every coordinator in the group (PanGroup.gateway_connection)."""
 
-    def __init__(self, hass: HomeAssistant, serial: str, semaphore: asyncio.Semaphore):
+    def __init__(self, hass: HomeAssistant, serial: str, semaphore: asyncio.Semaphore, on_demand: bool = False):
         self.hass = hass
         self.serial = serial
         self._semaphore = semaphore
+        # Connect on demand (a one-device tank): the link is closed
+        # IDLE_DISCONNECT_AFTER after the last hold() or ensure_connected().
+        self.on_demand = on_demand
+        # Open hold()s, the reason of the first (logged on connect), the
+        # armed idle close and when the current link was opened.
+        self._users = 0
+        self._reason = "operation"
+        self._idle_unsub: Optional[Callable[[], None]] = None
+        self._connected_at: Optional[float] = None
+        # On demand: the last hold() failed, so the device is checked again
+        # when it next advertises.
+        self.recheck_wanted = False
         self._device: Optional[MobiusDevice] = None
         # Coordinators relaying through this gateway must not reconnect it
         # concurrently.
@@ -475,12 +492,85 @@ class MobiusConnectionManager:
         except Exception as err:
             _LOGGER.debug("Closing the dropped connection to %s raised (ignored): %s", self.serial, err)
 
+    @contextlib.asynccontextmanager
+    async def hold(self, reason: str):
+        """Keeps the link open (no idle close) while an operation runs;
+        doesn't connect. On demand, a failure is logged and asks for a
+        recheck."""
+        self._cancel_idle_close()
+        if self._users == 0:
+            self._reason = reason
+        self._users += 1
+        try:
+            yield
+        except Exception as err:
+            if self.on_demand:
+                if isinstance(err, DeviceNotAdvertising):
+                    _LOGGER.warning(
+                        "%s: connect FAILED for %s: not advertising -- power-cycle the pump if this repeats",
+                        self.serial, reason,
+                    )
+                elif isinstance(err, ConnectFailed):
+                    _LOGGER.warning("%s: connect FAILED for %s: %s", self.serial, reason, err)
+                else:
+                    _LOGGER.warning("%s: %s FAILED: %s", self.serial, reason, err)
+                if reason != RECOVERY_CHECK_REASON:
+                    self.recheck_wanted = True
+            raise
+        else:
+            if self.on_demand:
+                self.recheck_wanted = False
+        finally:
+            self._users -= 1
+            self._arm_idle_close()
+
+    def _cancel_idle_close(self) -> None:
+        if self._idle_unsub is not None:
+            self._idle_unsub()
+            self._idle_unsub = None
+
+    @callback
+    def _arm_idle_close(self) -> None:
+        if not (self.on_demand and self.is_connected and self._users == 0):
+            return
+        self._cancel_idle_close()
+        self._idle_unsub = async_call_later(
+            self.hass, IDLE_DISCONNECT_AFTER,
+            HassJob(self._idle_timer_fired, f"mobius idle close of {self.serial}", cancel_on_shutdown=True),
+        )
+
+    @callback
+    def _idle_timer_fired(self, _now) -> None:
+        self._idle_unsub = None
+        self.hass.async_create_background_task(
+            self._async_idle_close(), f"mobius idle close of {self.serial}",
+        )
+
+    async def _async_idle_close(self) -> None:
+        """Closes an idle on-demand link. Not a loss: _lost_since stays
+        unset."""
+        async with self._lock:
+            if self._users or not self.is_connected:
+                return
+            # No await before _device is cleared: an ensure_connected()
+            # meanwhile waits on the lock and reconnects.
+            device, self._device = self._device, None
+            try:
+                await device.disconnect()
+            except Exception as err:
+                _LOGGER.debug("Closing the idle connection to %s raised (ignored): %s", self.serial, err)
+            _LOGGER.info(
+                "%s: disconnected after %ds idle (held %.1fs)", self.serial,
+                IDLE_DISCONNECT_AFTER.total_seconds(), time.monotonic() - self._connected_at,
+            )
+
     async def ensure_connected(self, acquire_semaphore: bool = True) -> MobiusDevice:
         """Returns the connected MobiusDevice, reconnecting first (address
         resolved from the serial via Home Assistant's Bluetooth cache) if
         needed. acquire_semaphore=False: the caller already holds the
         shared connection semaphore."""
         if self.is_connected:
+            self._arm_idle_close()
             return self._device
         if self._lost_since is None:
             self._lost_since = time.monotonic()
@@ -489,6 +579,7 @@ class MobiusConnectionManager:
         async with self._lock:
             # Another coordinator may have reconnected while we waited.
             if self.is_connected:
+                self._arm_idle_close()
                 return self._device
             self._raise_if_retired()
 
@@ -518,18 +609,26 @@ class MobiusConnectionManager:
                         "%s connection attempt failed after %.1fs: %s",
                         self.serial, time.monotonic() - connect_start, err,
                     )
-                    raise UpdateFailed(
+                    raise ConnectFailed(
                         f"Error connecting to {self.serial}: {err}"
                     ) from err
+                self._connected_at = time.monotonic()
                 _LOGGER.debug(
-                    "%s connected in %.1fs", self.serial, time.monotonic() - connect_start,
+                    "%s connected in %.1fs", self.serial, self._connected_at - connect_start,
                 )
+                if self.on_demand:
+                    _LOGGER.info(
+                        "%s: connected for %s in %.1fs", self.serial, self._reason,
+                        self._connected_at - connect_start,
+                    )
 
             self._device = new_device
             self._lost_since = None
+            self._arm_idle_close()
             return self._device
 
     async def disconnect(self) -> None:
+        self._cancel_idle_close()
         if self._device is not None:
             _LOGGER.debug("Disconnecting %s", self.serial)
             try:

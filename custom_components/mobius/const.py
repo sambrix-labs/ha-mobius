@@ -88,6 +88,14 @@ ADVERTISEMENT_MAX_AGE = timedelta(seconds=60)
 # instead of after GATEWAY_FAILURE_THRESHOLD failed polls.
 GATEWAY_GONE_AFTER = timedelta(seconds=20)
 
+# Connect on demand (a one-device tank): the link is closed this long after
+# its last use, so the device advertises again and other apps can connect.
+IDLE_DISCONNECT_AFTER = timedelta(seconds=10)
+
+# The reason of the check run when a device that failed advertises again;
+# its own failure doesn't ask for another one.
+RECOVERY_CHECK_REASON = "check after advertisement"
+
 # A relayed device whose relay fails while it isn't advertising is only
 # counted as failing when the mesh peer list read this recently still
 # lists it (it is on the mesh, only out of Bluetooth range). Otherwise the
